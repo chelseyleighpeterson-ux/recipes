@@ -1060,7 +1060,7 @@ function authMsg(e){
   if(/signups? not allowed|signup.*disabled|not allowed/i.test(m))return'New accounts are switched off. Sign in with the account you made.';
   if(/already registered|already been registered/i.test(m))return'That email already has an account. Tap Sign in.';
   if(/password/i.test(m))return'Use a password with at least 6 characters.';
-  return'Something went wrong. Check your connection and try again.';
+  return'Something went wrong: '+(m||'unknown error')+'. Check your connection and try again.';
 }
 function showLogin(){
   gate('Welcome back','Sign in to open your recipes.');
@@ -1069,7 +1069,8 @@ function showLogin(){
   const busy=b=>{btnIn.disabled=b;btnUp.disabled=b};
   $('auth').onsubmit=async e=>{
     e.preventDefault();err.textContent='';busy(true);
-    const{data,error}=await sb.auth.signInWithPassword({email:$('au-email').value.trim(),password:$('au-pass').value});
+    let res;try{res=await sb.auth.signInWithPassword({email:$('au-email').value.trim(),password:$('au-pass').value})}catch(x){res={error:x}}
+    const{data,error}=res;
     busy(false);
     if(error)return err.textContent=authMsg(error);
     start(data.session);
@@ -1079,7 +1080,8 @@ function showLogin(){
     err.textContent='';
     if(!email||password.length<6)return err.textContent='Enter your email and a password of at least 6 characters.';
     busy(true);
-    const{data,error}=await sb.auth.signUp({email,password});
+    let res;try{res=await sb.auth.signUp({email,password})}catch(x){res={error:x}}
+    const{data,error}=res;
     busy(false);
     if(error)return err.textContent=authMsg(error);
     if(data.session)start(data.session);
