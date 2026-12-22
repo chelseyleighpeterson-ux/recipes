@@ -298,10 +298,9 @@ svg{display:block}
       <div>
         <ol>
           <li>In the app, tap Share, then Copy link, and paste it into the link box below.</li>
-          <li>Screenshot the recipe, or save the video's cover, and add it under Photos. The first photo is the cover.</li>
-          <li>Press and hold the caption, tap Copy and paste it into the caption box. Then copy the ingredients and steps into their boxes.</li>
+          <li>The app reads the caption and cover picture and fills in the recipe. Check it over.</li>
+          <li>If the recipe is only spoken in the video, add a screenshot of it under Photos, or paste the caption, and tap the button again.</li>
         </ol>
-        These apps don't let other apps read their posts, so the link is kept for reference and the text and picture come from you.
       </div>
     </details>
     <label class="fld"><span>Link to the post</span><input id="f-url" type="url" inputmode="url" autocomplete="off" placeholder="https://www.tiktok.com/..."><small id="f-platform"></small></label>
@@ -313,7 +312,7 @@ svg{display:block}
     </div>
     <label class="fld"><span>Caption or recipe text</span><textarea id="f-caption" rows="5" placeholder="Paste the caption here. You can leave it empty if you only have a screenshot."></textarea></label>
     <div class="ai-row">
-      <button class="btn gold sm" id="f-ai" type="button" hidden>Fill in the details for me</button>
+      <button class="btn gold sm" id="f-ai" type="button">Get the recipe from the link</button>
       <button class="linkbtn" id="f-ai-stop" type="button" hidden>Stop</button>
       <small id="f-ai-note" role="status"></small>
     </div>
@@ -760,65 +759,54 @@ $('f-save').onclick=saveRecipe;
 $('save-top').onclick=saveRecipe;
 
 /* ---------- Fill in with Claude ---------- */
-function updateAi(){$('f-ai').hidden=!sample}
-function aiMsg(e){
-  switch(e&&e.code){
-    case'not_granted':case'sampling_disabled':return"Claude wasn't allowed to read this. You can still type the recipe in.";
-    case'rate_limited':return'Too many requests for now. Try again in a minute.';
-    case'invalid_json':case'empty_completion':case'refused':return"Couldn't pick a recipe out of that. Paste the full caption or use a clearer screenshot.";
-    case'image_rejected':return"One of the photos couldn't be read. Try a screenshot instead.";
-    default:return'Something went wrong. You can still type the recipe in.';
-  }
-}
+function updateAi(){$('f-ai').hidden=false}
+const toDataUrl=b=>new Promise((ok,no)=>{const f=new FileReader();f.onload=()=>ok(f.result);f.onerror=no;f.readAsDataURL(b)});
 async function aiFill(){
-  if(!sample||aiCtl)return;
-  const text=$('f-caption').value.trim();
+  if(aiCtl)return;
   const note=$('f-ai-note');
-  const canImg=!!(sampleCaps&&sampleCaps.images);
-  let blobs=[];
-  if(canImg){
-    const cap=sampleCaps.images.maxCount||MAX_PHOTOS;
-    for(const p of S.photos.slice(0,cap)){
-      try{blobs.push(p.blob||await(await fetch(imgUrl(p.id))).blob())}catch(e){}
-    }
-  }
-  if(!text&&!blobs.length){note.textContent=S.photos.length&&!canImg?"Reading photos isn't available here. Paste the caption text instead.":'Paste the caption or add a screenshot first.';return}
   const url=normUrl($('f-url').value);
-  const prompt=[
-    'You are reading a recipe that someone saved from social media (TikTok, Instagram or Facebook).',
-    text?'Caption or recipe text they pasted:\n"""\n'+text.slice(0,20000)+'\n"""':'They pasted no text.',
-    blobs.length?'Screenshots or photos of the post are attached. Read any recipe text in them.':'',
-    url?'Link to the post (for context only, you cannot open it): '+url:'',
-    '',
-    'Extract the recipe. Reply with only one JSON object in exactly this shape:',
-    '{"title": string, "category": "breakfast"|"lunch"|"snack"|"dessert"|"dinner", "servings": string, "ingredients": [string], "steps": [string], "notes": string}',
-    'Rules: use only what the text and images show and never invent amounts. Keep the original units. One ingredient per array item, with its amount. When the recipe groups ingredients (for example the dough, the filling, the icing), add a heading item that ends with a colon, such as "For the dough:", before each group. One step per array item, without step numbers. servings is an empty string when it is not stated. Put tips, oven temperatures or timing that do not fit a step in notes, or leave notes empty. Choose the category from the kind of dish. If no recipe is present, return empty arrays and an empty title.'
-  ].join('\n');
+  const text=$('f-caption').value.trim();
+  const imgs=[];let size=0;
+  for(const p of S.photos){
+    if(imgs.length>=3||p.fromLink)continue;
+    try{const b=p.blob||await(await fetch(imgUrl(p.id))).blob();if(size+b.size>2.8e6)break;size+=b.size;imgs.push(await toDataUrl(b))}catch(e){}
+  }
+  if(!url&&!text&&!imgs.length){note.textContent='Paste the link to the post first.';$('f-url').focus();return}
+  $('f-url').value=url||$('f-url').value;updatePlatform();
   aiCtl=new AbortController();
-  $('f-ai').disabled=true;$('f-ai-stop').hidden=false;note.textContent='Reading the recipe\u2026';
+  $('f-ai').disabled=true;$('f-ai-stop').hidden=false;note.textContent='Reading the post\u2026';
   try{
-    const opts={signal:aiCtl.signal,cache:false};
-    if(blobs.length)opts.images=blobs;
-    const d=await sample.json(prompt,opts);
-    const arr=v=>Array.isArray(v)?v.map(x=>String(x).trim()).filter(Boolean):[];
-    const ing=arr(d&&d.ingredients),stp=arr(d&&d.steps);
-    const title=String(d&&d.title||'').trim();
-    if(!title&&!ing.length&&!stp.length){note.textContent="Couldn't find a recipe in that. Paste the full caption or use a clearer screenshot.";return}
-    if(title)$('f-title').value=title;
-    if(d&&CAT_LABEL[d.category])setCat(d.category);
-    if(d&&d.servings!=null&&String(d.servings).trim())$('f-serves').value=String(d.servings).trim();
-    if(ing.length)$('f-ing').value=ing.join('\n');
-    if(stp.length)$('f-steps').value=stp.join('\n');
-    if(d&&String(d.notes||'').trim())$('f-notes').value=String(d.notes).trim();
+    const{data:{session}}=await sb.auth.getSession();
+    const r=await fetch('/api/import',{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer '+((session&&session.access_token)||'')},body:JSON.stringify({url,caption:text,images:imgs}),signal:aiCtl.signal});
+    if(r.status===404){note.textContent="The link reader isn't set up yet. Upload the api folder to GitHub, then try again.";return}
+    if(r.status===401){note.textContent='Please sign in again.';return}
+    if(r.status===400){note.textContent="That link doesn't look right.";return}
+    if(!r.ok){note.textContent="Couldn't read that post. Add a screenshot or paste the caption.";return}
+    const d=await r.json();
+    const arr=v=>Array.isArray(v)?v.filter(Boolean):[];
+    const setIf=(id,v)=>{if(v&&!$(id).value.trim())$(id).value=v};
+    setIf('f-title',d.title);setIf('f-serves',d.servings);
+    if(arr(d.ingredients).length&&!$('f-ing').value.trim())$('f-ing').value=d.ingredients.join('\n');
+    if(arr(d.steps).length&&!$('f-steps').value.trim())$('f-steps').value=d.steps.join('\n');
+    if(d.category&&CAT_LABEL[d.category]&&!S.fcat)setCat(d.category);
+    if(d.caption&&!$('f-caption').value.trim())$('f-caption').value=d.caption;
+    if(!(d.got&&d.got.recipe)&&d.caption)setIf('f-notes',d.caption);else setIf('f-notes',d.notes);
+    if(d.cover&&!S.photos.some(p=>p.fromLink)&&S.photos.length<MAX_PHOTOS){
+      try{const b=await(await fetch(d.cover)).blob();S.photos.unshift({blob:b,url:URL.createObjectURL(b),fromLink:true});renderPhotos()}catch(e){}
+    }
     S.dirty=true;
-    note.textContent=(!canImg&&S.photos.length?'Filled in from the pasted text only. ':'Filled in. ')+'Check it over, then save.';
+    const g=d.got||{};
+    if(g.recipe)note.textContent='Filled in'+(d.cover?' with the cover picture':'')+'. Check it over, then save.';
+    else if(g.text)note.textContent="Found the caption"+(d.cover?' and cover picture':'')+" but no ingredients list in it"+(g.aiAvailable?'.':'. A screenshot of the recipe will help.')+" You can type or paste the rest.";
+    else note.textContent=(d.cover?'Got the cover picture, but':'Couldn\'t get anything from')+' that post. '+(d.cover?'':'')+'Add a screenshot of the recipe or paste the caption, then tap the button again.';
   }catch(e){
-    note.textContent=e&&e.code==='cancelled'?'':aiMsg(e);
+    note.textContent=e&&e.name==='AbortError'?'':"Couldn't reach the link reader. Check your connection and try again.";
   }finally{
     aiCtl=null;$('f-ai').disabled=false;$('f-ai-stop').hidden=true;
   }
 }
 $('f-ai').onclick=aiFill;
+$('f-url').addEventListener('paste',()=>setTimeout(()=>{if(normUrl($('f-url').value)&&!$('f-title').value.trim()&&!aiCtl)aiFill()},80));
 $('f-ai-stop').onclick=()=>{if(aiCtl)aiCtl.abort()};
 
 /* ---------- PDF ---------- */
@@ -1099,7 +1087,7 @@ async function start(session){
   render();
   const t=setTimeout(()=>{if(!S.ready){S.ready=true;S.slow=true;render()}else if(!S.confirmed){S.slow=true;render()}},10000);
   col.orderBy('createdAt','desc').onSnapshot(snap=>{clearTimeout(t);onSnap(snap)},()=>{clearTimeout(t);S.ready=true;S.failed=true;render()});
-  if(shareIntent){const f={url:shareIntent.url,caption:shareIntent.caption,notes:shareIntent.caption,title:shareIntent.title};shareIntent=null;openEdit(null,f)}
+  if(shareIntent){const f={url:shareIntent.url,caption:shareIntent.caption,notes:shareIntent.caption,title:shareIntent.title};shareIntent=null;openEdit(null,f);if(f.url)setTimeout(()=>aiFill(),150)}
 }
 $('signout').onclick=async()=>{await sb.auth.signOut();location.reload()};
 async function boot(){
