@@ -96,39 +96,89 @@ function heuristic(raw) {
   return { title, servings: sv ? sv[1].replace(/\s+/g, '') : '', ingredients: ing, steps: stp, category: guessCategory(raw || '') };
 }
 
-async function aiParse({ text, images, url }) {
-  const key = process.env.ANTHROPIC_API_KEY;
-  if (!key) return null;
-  const content = [];
-  for (const d of images) {
-    const m = /^data:(image\/(?:jpeg|png|webp|gif));base64,(.+)$/.exec(d || '');
-    if (m) content.push({ type: 'image', source: { type: 'base64', media_type: m[1], data: m[2] } });
-  }
-  content.push({ type: 'text', text: [
+const hasAi = () => !!(process.env.GEMINI_API_KEY || process.env.ANTHROPIC_API_KEY);
+
+function buildPrompt({ text, url, hasMedia, hasVideo }) {
+  return [
     'You are reading a recipe that someone saved from social media or a website.',
     text ? 'Text found with the post (caption, title or page text):\n"""\n' + text.slice(0, 15000) + '\n"""' : 'No text was found.',
-    content.length ? 'Photos or screenshots are attached. Read any recipe text in them.' : '',
+    hasMedia ? 'Photos or screenshots are attached. Read any recipe text in them.' : '',
+    hasVideo ? 'A video is attached. Listen to what is said and read any text shown on screen, and use both to write down the recipe.' : '',
     url ? 'Link (context only): ' + url : '',
     '',
     'Reply with only one JSON object in exactly this shape:',
     '{"title": string, "category": "breakfast"|"lunch"|"snack"|"dessert"|"dinner", "servings": string, "ingredients": [string], "steps": [string], "notes": string}',
-    'Rules: use only what is shown and never invent amounts. Keep the original units. One ingredient per item, with its amount.',
+    'Rules: use only what is shown or said and never invent amounts. Keep the original units. One ingredient per item, with its amount.',
     'When ingredients are grouped (for example the dough and the icing) add a heading item that ends with a colon, such as "For the dough:".',
     'Steps are in order, one per item, without numbers. Put tips or extra info in notes. If there is no recipe, return empty arrays and an empty title.',
     'Pick the category that fits best.'
-  ].filter(Boolean).join('\n') });
-  const r = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
-    body: JSON.stringify({ model: process.env.ANTHROPIC_MODEL || 'claude-haiku-5-5', max_tokens: 2500, messages: [{ role: 'user', content }] }),
-    signal: AbortSignal.timeout(40000)
-  });
-  if (!r.ok) throw new Error('ai ' + r.status);
-  const j = await r.json();
-  const t = (j.content || []).map(c => c.text || '').join('');
+  ].filter(Boolean).join('\n');
+}
+function parseJsonLoose(t) {
   const a = t.indexOf('{'), b = t.lastIndexOf('}');
   if (a < 0 || b < 0) throw new Error('ai json');
   return JSON.parse(t.slice(a, b + 1));
+}
+async function aiParse({ text, images, pdfs, video, url }) {
+  const parsedImgs = [];
+  for (const d of images) {
+    const m = /^data:(image\/(?:jpeg|png|webp|gif));base64,(.+)$/.exec(d || '');
+    if (m) parsedImgs.push({ mime: m[1], data: m[2] });
+  }
+  const parsedPdfs = (pdfs || []).map(d => /^data:application\/pdf;base64,(.+)$/.exec(d || '')).filter(Boolean).map(m => m[1]);
+  const prompt = buildPrompt({ text, url, hasMedia: parsedImgs.length > 0 || parsedPdfs.length > 0, hasVideo: !!video });
+
+  if (process.env.GEMINI_API_KEY) {
+    const parts = [{ text: prompt }];
+    for (const i of parsedImgs) parts.push({ inline_data: { mime_type: i.mime, data: i.data } });
+    for (const p of parsedPdfs) parts.push({ inline_data: { mime_type: 'application/pdf', data: p } });
+    if (video) parts.push({ inline_data: { mime_type: 'video/mp4', data: video } });
+    const model = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+    const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent', {
+      method: 'POST',
+      headers: { 'x-goog-api-key': process.env.GEMINI_API_KEY, 'content-type': 'application/json' },
+      body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: { responseMimeType: 'application/json', temperature: 0.1 } }),
+      signal: AbortSignal.timeout(90000)
+    });
+    if (!r.ok) throw new Error('gemini ' + r.status);
+    const j = await r.json();
+    const t = ((j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts) || []).map(p => p.text || '').join('');
+    return parseJsonLoose(t);
+  }
+
+  const content = parsedImgs.map(i => ({ type: 'image', source: { type: 'base64', media_type: i.mime, data: i.data } }));
+  for (const p of parsedPdfs) content.unshift({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: p } });
+  content.push({ type: 'text', text: prompt });
+  const r = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: { 'x-api-key': process.env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+    body: JSON.stringify({ model: process.env.ANTHROPIC_MODEL || 'claude-haiku-5-5', max_tokens: 2500, messages: [{ role: 'user', content }] }),
+    signal: AbortSignal.timeout(60000)
+  });
+  if (!r.ok) throw new Error('claude ' + r.status);
+  const j = await r.json();
+  return parseJsonLoose((j.content || []).map(c => c.text || '').join(''));
+}
+
+// Best effort: fetch the video file so the AI can watch and listen (TikTok only, short videos only)
+async function getVideo(canon, tries) {
+  try {
+    const r = await get('https://www.tikwm.com/api/?url=' + encodeURIComponent(canon), 12000, 'application/json');
+    tries.push('video info ' + r.status);
+    if (!r.ok) return null;
+    const j = await r.json();
+    const d = j && j.data;
+    const link = d && (d.play || d.wmplay || d.hdplay);
+    if (!link) return null;
+    const v = await get(safeUrl(link) || '', 30000, 'video/*');
+    tries.push('video file ' + v.status);
+    if (!v.ok) return null;
+    const len = Number(v.headers.get('content-length') || 0);
+    if (len > 18_000_000) { tries.push('video too big'); return null; }
+    const buf = Buffer.from(await v.arrayBuffer());
+    if (buf.length > 18_000_000) { tries.push('video too big'); return null; }
+    return buf.toString('base64');
+  } catch (e) { tries.push('video failed'); return null; }
 }
 
 async function coverFrom(url) {
@@ -153,21 +203,60 @@ async function whoIs(token) {
 }
 
 async function gather(url) {
-  const out = { platform: '', text: '', image: '', ld: null };
+  const out = { platform: '', text: '', image: '', ld: null, tries: [] };
   let host = '';
   try { host = new URL(url).hostname.replace(/^www\./, ''); } catch (e) { /* ignore */ }
   if (/(^|\.)tiktok\.com$/.test(host)) {
     out.platform = 'TikTok';
+    let canon = url;
     try {
-      const r = await get('https://www.tiktok.com/oembed?url=' + encodeURIComponent(url), 9000, 'application/json');
+      // short links (vm.tiktok.com/...) must be turned into the full video address first
+      if (!/\/video\/\d+/.test(url)) {
+        const r0 = await get(url, 9000);
+        out.tries.push('open link ' + r0.status);
+        if (/\/video\/\d+/.test(r0.url)) canon = r0.url;
+      }
+      const cu = new URL(canon); cu.search = ''; canon = cu.href;
+    } catch (e) { out.tries.push('open link failed'); }
+    out.canon = canon;
+    try {
+      const r = await get('https://www.tiktok.com/oembed?url=' + encodeURIComponent(canon), 9000, 'application/json');
+      out.tries.push('oembed ' + r.status);
       if (r.ok) { const j = await r.json(); out.text = decode(j.title || ''); out.image = j.thumbnail_url || ''; }
-    } catch (e) { /* fall through */ }
+    } catch (e) { out.tries.push('oembed failed'); }
+    if (!out.text) {
+      try {
+        const r = await get(canon, 10000);
+        out.tries.push('page ' + r.status);
+        const html = r.ok ? await r.text() : '';
+        const m = /<script[^>]+id=["']__UNIVERSAL_DATA_FOR_REHYDRATION__["'][^>]*>([\s\S]*?)<\/script>/.exec(html);
+        if (m) {
+          try {
+            const it = JSON.parse(m[1])['__DEFAULT_SCOPE__']['webapp.video-detail'].itemInfo.itemStruct;
+            out.text = decode(it.desc || '');
+            out.image = out.image || (it.video && (it.video.originCover || it.video.cover)) || '';
+          } catch (e) {
+            const d = /"desc":"((?:[^"\\]|\\.)*)"/.exec(m[1]);
+            if (d) { try { out.text = JSON.parse('"' + d[1] + '"'); } catch (e2) { /* ignore */ } }
+          }
+        }
+        if (!out.text && html) { out.text = meta(html, 'og:description') || meta(html, 'description'); out.image = out.image || meta(html, 'og:image'); }
+      } catch (e) { out.tries.push('page failed'); }
+    }
+    if (!out.text) {
+      try {
+        const r = await get('https://www.tikwm.com/api/?url=' + encodeURIComponent(canon), 12000, 'application/json');
+        out.tries.push('backup ' + r.status);
+        if (r.ok) { const j = await r.json(); const d = j && j.data; if (d) { out.text = decode(d.title || ''); out.image = out.image || d.cover || d.origin_cover || ''; } }
+      } catch (e) { out.tries.push('backup failed'); }
+    }
   } else if (/(^|\.)instagram\.com$/.test(host)) out.platform = 'Instagram';
   else if (/(^|\.)(facebook\.com|fb\.watch|fb\.com)$/.test(host)) out.platform = 'Facebook';
   else out.platform = host;
 
-  if (!out.text || out.platform !== 'TikTok') {
+  if (out.platform !== 'TikTok') {
     const html = await getText(url, 10000);
+    out.tries.push(html ? 'page ok' : 'page blocked');
     if (html) {
       out.ld = fromLdJson(html);
       let d = meta(html, 'og:description') || meta(html, 'description');
@@ -191,16 +280,26 @@ module.exports = async (req, res) => {
   if (body.url && !url) return res.status(400).json({ error: 'bad_link' });
   const caption = String(body.caption || '').slice(0, 20000);
   const images = Array.isArray(body.images) ? body.images.slice(0, 3) : [];
-  if (!url && !caption && !images.length) return res.status(400).json({ error: 'nothing' });
+  const pdfs = Array.isArray(body.pdfs) ? body.pdfs.slice(0, 1) : [];
+  if (!url && !caption && !images.length && !pdfs.length) return res.status(400).json({ error: 'nothing' });
 
-  const g = url ? await gather(url) : { platform: '', text: '', image: '', ld: null };
+  const g = url ? await gather(url) : { platform: '', text: '', image: '', ld: null, tries: [] };
   const text = [caption, g.text].filter(Boolean).join('\n').trim();
-  let r = null, usedAi = false;
+  let r = null, usedAi = false, usedVideo = false;
+  const enough = x => x && Array.isArray(x.ingredients) && x.ingredients.length > 0 && Array.isArray(x.steps) && x.steps.length > 0;
 
   if (g.ld && g.ld.ingredients.length && g.ld.steps.length) {
     r = { title: g.ld.title, servings: g.ld.servings, ingredients: g.ld.ingredients, steps: g.ld.steps, category: CATS.includes(g.ld.category.toLowerCase()) ? g.ld.category.toLowerCase() : guessCategory(g.ld.title), notes: '' };
-  } else if (process.env.ANTHROPIC_API_KEY && (text || images.length)) {
-    try { r = await aiParse({ text, images, url }); usedAi = true; } catch (e) { r = null; }
+  } else {
+    const fromText = text ? heuristic(text) : null;
+    if (enough(fromText) && !images.length && !pdfs.length) {
+      r = { ...fromText, notes: '' };
+    } else if (hasAi() && (text || images.length || pdfs.length || g.canon)) {
+      let video = null;
+      if (process.env.GEMINI_API_KEY && g.platform === 'TikTok' && g.canon && !images.length && !pdfs.length) video = await getVideo(g.canon, g.tries);
+      try { r = await aiParse({ text, images, pdfs, video, url }); usedAi = true; usedVideo = !!video; }
+      catch (e) { g.tries.push(String(e && e.message || 'ai failed').slice(0, 40)); r = null; }
+    }
   }
   if (!r) r = { ...heuristic(text), notes: '' };
 
@@ -208,9 +307,9 @@ module.exports = async (req, res) => {
   const out = {
     title: String(r.title || '').trim(), category: CATS.includes(r.category) ? r.category : guessCategory(text),
     servings: r.servings == null ? '' : String(r.servings).trim(), ingredients: arr(r.ingredients), steps: arr(r.steps),
-    notes: String(r.notes || '').trim(), platform: g.platform, caption: text,
+    notes: String(r.notes || '').trim(), platform: g.platform, caption: text, debug: g.tries.join(', '),
     cover: await coverFrom((g.ld && g.ld.image) || g.image),
-    got: { text: !!text, recipe: arr(r.ingredients).length > 0 || arr(r.steps).length > 0, ai: usedAi, aiAvailable: !!process.env.ANTHROPIC_API_KEY }
+    got: { text: !!text, recipe: arr(r.ingredients).length > 0 || arr(r.steps).length > 0, ai: usedAi, video: usedVideo, aiAvailable: hasAi() }
   };
   return res.status(200).json(out);
 };
